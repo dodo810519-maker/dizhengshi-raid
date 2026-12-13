@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+  <head><meta charset="UTF-8" /><title>sim</title></head>
+  <body>
+    <pre id="out">running</pre>
+    <script>
+      window.addEventListener("error", (e) => {
+        document.querySelector("#out").textContent += `\nERROR ${e.message} @ ${e.filename}:${e.lineno}`;
+      });
+      window.addEventListener("unhandledrejection", (e) => {
+        document.querySelector("#out").textContent += `\nREJECT ${e.reason && e.reason.stack}`;
+      });
+    </script>
+    <script type="module">
+      import {
+        buildExam, checkinExp, countableRows, currentRun, dayKey, defaultSave, doCheckin as rawCheckin, doExam, examBlock, examExp,
+        forgetBuiltin, groupOf, levelInfo, locate, longestRun, makeId, nextAction, normalizeSave, pauseTimer, phaseState, phasesOf, previewDamage,
+        restoreCurriculum, resumeTimer, rollDrop, sessionMs, setStrategy, shiftDay, startStudy, stopStudy, studyMsOf, TITLES,
+      } from "../js/game.js";
+
+      function doCheckin(save, id, now, rng) {
+        return rawCheckin(save, id, now, rng);
+      }
+      import { CURRICULUM } from "../js/curriculum.js";
+      import { QUESTION_BANK } from "../js/bank.js";
+      import { pickCard, scoreCard } from "../js/content.js";
+      import { drawReportCanvas } from "../js/report.js";
+
+      const lines = [];
+      let fails = 0;
+      const check = (ok, msg) => {
+        if (!ok) fails += 1;
+        lines.push(`${ok ? "PASS" : "FAIL"} ${msg}`);
+      };
+
+      function mulberry32(seed) {
+        return () => {
+          seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+          let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      const detail = (text) => ({ id: makeId(), text });
+      const minor = (title, n = 2) => ({ id: makeId(), title, details: Array.from({ length: n }, (_, i) => detail(`${title}-${i}`)) });
+
+      function buildSubjects() {
+        return [
+          { id: makeId(), title: "民法概要", majors: [
+            { id: makeId(), title: "民法物權編", boss: true, questions: [], minors: [minor("所有權"), minor("地上權"), minor("抵押權")] },
+          ] },
+          { id: makeId(), title: "土地法規", majors: [
+            { id: makeId(), title: "土地法", boss: false, questions: [], minors: [minor("第34條之1"), minor("地籍")] },
+            { id: makeId(), title: "平均地權條例", boss: false, questions: [], minors: [minor("照價收買"), minor("市地重劃")] },
+          ] },
+          { id: makeId(), title: "土地稅法規", majors: [
+            { id: makeId(), title: "土地增值稅試算", boss: false, questions: [], minors: [minor("稅基"), minor("稅率"), minor("自用住宅")] },
+          ] },
+        ];
+      }
+
+      function allMinorIds(save) {
+        return countableRows(save).map((row) => row.minor.id);
+      }
+
+      function runCampaign({ strategy, seed, mutate, takeDungeon }) {
+        const tag = `策略${strategy}${mutate ? "+中途增刪" : ""}${takeDungeon ? "+隱藏副本" : ""}`;
+        const rng = mulberry32(seed);
+        const save = defaultSave();
+        setStrategy(save, strategy);
+        save.subjects = buildSubjects();
+        let now = new Date(2026, 9, 1, 20, 0);
+        let steps = 0;
+        let crits = 0;
+        let critMathOk = true;
+        let earlyZero = false;
+        const clears = [];
+        let added = false;
+        let removed = false;
+        let offered = false;
+        for (let round = 0; round < 400; round += 1) {
+          let acted = false;
+          for (const id of allMinorIds(save)) {
+            const row = countableRows(save).find((item) => item.minor.id === id);
+            if (!row) continue;
+            save.drafts[id] = row.minor.details.map((d) => d.id);
+            const r = doCheckin(save, id, now, rng);
+            if (r.error) continue;
+            acted = true;
+            steps += 1;
+            now = new Date(now.getTime() + 37 * 60 * 1000);
+            if (r.after.remCount > 0 && r.after.hp <= 0) earlyZero = true;
+            if (r.clear) {
+              clears.push({ clear: r.clear, phase: r.phase.id, hp: r.after.hp, dealt: r.after.dealt, maxHp: r.after.maxHp });
+            }
+            if (mutate && !added && steps === 9) {
+              save.subjects[1].majors[0].minors.push(minor("新加的小章", 3));
+              added = true;
+            }
+            if (mutate && !removed && steps === 17) {
+              save.subjects[2].majors[0].minors.splice(1, 1);
+              removed = true;
+            }
+          }
+          for (const subject of save.subjects) {
+            for (const major of subject.majors) {
+              if (examBlock(save, major)) continue;
+              const roll = rng();
+              const correct = roll < 0.4 ? 5 : roll < 0.55 ? 2 : 3;
+              const pass = (save.examPasses[major.id] || 0) + 1;
+              if (correct === 5) {
+                const normal = previewDamage(save, pass, "exam", false);
+                const crit = previewDamage(save, pass, "exam", true);
+                const phase = phasesOf(save).find((p) => pass >= p.start && pass <= p.end);
+                const st = phase ? phaseState(save, phase) : null;
+                if (st && crit < st.hp - st.remCount && crit !== Math.round(normal * 1.5)) critMathOk = false;
+              }
+              const r = doExam(save, major.id, correct, 5, now, rng);
+              if (r.error) continue;
+              acted = true;
+              if (r.crit) crits += 1;
+              if (r.after && r.after.remCount > 0 && r.after.hp <= 0) earlyZero = true;
+            }
+          }
+          const phases = phasesOf(save);
+          if (takeDungeon && strategy === 3 && !save.dungeon && phaseState(save, phases[0]).cleared) {
+            offered = save.certificate;
+            save.dungeon = true;
+            acted = true;
+          }
+          if (!acted) break;
+        }
+        const phases = phasesOf(save);
+        const states = phases.map((phase) => phaseState(save, phase));
+        const n = countableRows(save).length;
+        check(!earlyZero, `${tag}: 最後一次登記之前，魔王血量從沒歸零`);
+        check(states.every((st) => st.cleared && st.hp === 0), `${tag}: 每個階段最後都歸零 (${states.map((s) => s.hp).join(",")})`);
+        check(states.every((st) => st.dealt === st.maxHp), `${tag}: 傷害總和剛好等於總血量 (${states.map((s) => `${s.dealt}/${s.maxHp}`).join(", ")})`);
+        check(clears.length === phases.length && clears.every((c) => c.hp === 0), `${tag}: 歸零發生在登記那一下 (${clears.map((c) => c.clear).join(",")})`);
+        if (!mutate) {
+          const expected = strategy === 5 ? [n * 5 * 100] : takeDungeon ? [n * 300, n * 200] : [n * 300];
+          check(states.map((s) => s.maxHp).join() === expected.join(), `${tag}: 總血量 = 小章數×遍數×100 (${states.map((s) => s.maxHp).join(",")})`);
+        }
+        check(crits > 0 && critMathOk, `${tag}: 出現暴擊 ${crits} 次，暴擊 = 1.5 倍`);
+        if (takeDungeon) {
+          check(offered && save.certificate, `${tag}: 第一形態擊破後拿到資格證書`);
+          check(clears[0]?.clear === "stage" && clears[1]?.clear === "final", `${tag}: 先階段擊破再最終 K.O.`);
+        }
+        if (mutate) check(added && removed, `${tag}: 中途有新增和刪除小章`);
+        return save;
+      }
+
+      runCampaign({ strategy: 3, seed: 11, mutate: false, takeDungeon: false });
+      runCampaign({ strategy: 5, seed: 22, mutate: false, takeDungeon: false });
+      runCampaign({ strategy: 3, seed: 33, mutate: false, takeDungeon: true });
+      runCampaign({ strategy: 3, seed: 44, mutate: true, takeDungeon: true });
+      runCampaign({ strategy: 5, seed: 55, mutate: true, takeDungeon: false });
+      for (let seed = 100; seed < 130; seed += 1) {
+        const s = runCampaign({ strategy: seed % 2 ? 3 : 5, seed, mutate: seed % 3 === 0, takeDungeon: seed % 2 === 1 });
+      }
+
+      // EXP
+      check([1, 2, 3, 4].map((p) => checkinExp(p, false)).join() === "100,150,200,200", "登記經驗 100/150/200");
+      check([1, 2, 3].map((p) => checkinExp(p, true)).join() === "150,225,300", "魔王章節經驗 1.5 倍 150/225/300");
+      {
+        const save = defaultSave();
+        setStrategy(save, 3);
+        save.subjects = buildSubjects();
+        const m = save.subjects[0].majors[0].minors[0];
+        save.drafts[m.id] = m.details.map((d) => d.id);
+        const r = doCheckin(save, m.id, new Date(2026, 9, 1, 10), () => 0.9);
+        check(r.exp === 150 && save.xp === 150, `魔王章節實際登記得到 ${r.exp} EXP`);
+        check(examExp(0, 5, false) > 0, `考試沒過也有經驗 (${examExp(0, 5, false)})`);
+      }
+      check(levelInfo(0).level === 1 && levelInfo(200).level === 2 && levelInfo(10 ** 9).level === 50, "等級從 1 開始，200 EXP 升 2 級，上限 50 級");
+      {
+        const total = 100 * (100 + 150 + 200) + 20 * 3 * examExp(4, 5, false);
+        const lv = levelInfo(total).level;
+        check(lv >= 40 && lv <= 50, `100 個小章刷 3 遍約 ${total} EXP → Lv.${lv}`);
+      }
+
+      // pity
+      {
+        const save = defaultSave();
+        save.eligible.national = true;
+        let got = null;
+        let tries = 0;
+        while (!got && tries < 10) {
+          tries += 1;
+          got = rollDrop(save, () => 0.99);
+        }
+        check(got && tries === 6, `運氣最差時，第 ${tries} 次保證掉落`);
+        check(save.equippedTitle === "national", "掉落後自動裝備");
+        const empty = defaultSave();
+        check(rollDrop(empty, () => 0) === null && empty.dropMisses === 0, "掉落池是空的時候不算失手次數");
+        const lucky = defaultSave();
+        lucky.eligible.caffeine = true;
+        check(rollDrop(lucky, () => 0.1)?.id === "caffeine", "35% 機率內第一次就掉");
+      }
+
+      // dates & streaks
+      check(shiftDay("2026-01-31", 1) === "2026-02-01" && shiftDay("2028-02-28", 1) === "2028-02-29" && shiftDay("2026-03-01", -1) === "2026-02-28", "跨月、閏年日期加減正確");
+      {
+        const run = ["2026-01-28", "2026-01-29", "2026-01-30", "2026-01-31", "2026-02-01", "2026-02-02", "2026-02-03"];
+        check(longestRun(run) === 7, "1/28 到 2/3 跨月連續 7 天");
+        check(longestRun(["2026-10-29", "2026-10-30", "2026-10-31", "2026-11-01", "2026-11-03"]) === 4, "10 月到 11 月中斷一天，連續 4 天");
+        check(currentRun(run, "2026-02-04") === 7 && currentRun(run, "2026-02-05") === 0, "目前連續天數：昨天有唸也算，斷兩天歸零");
+      }
+      {
+        const save = defaultSave();
+        setStrategy(save, 3);
+        save.subjects = buildSubjects();
+        const ids = allMinorIds(save);
+        for (let i = 0; i < 7; i += 1) {
+          const id = ids[i];
+          save.drafts[id] = countableRows(save).find((row) => row.minor.id === id).minor.details.map((d) => d.id);
+          doCheckin(save, id, new Date(2026, 0, 28 + i, 9), () => 0.99);
+        }
+        check(Boolean(save.achievements.streak7), "實際跨月連續登記 7 天，解鎖連續奮戰 7 天");
+      }
+
+      // late night title
+      {
+        const save = defaultSave();
+        setStrategy(save, 3);
+        save.subjects = buildSubjects();
+        const major = save.subjects[1].majors[1];
+        for (const m of major.minors) {
+          save.drafts[m.id] = m.details.map((d) => d.id);
+          doCheckin(save, m.id, new Date(2026, 9, 31, 23, 10), () => 0.99);
+        }
+        doExam(save, major.id, 3, 5, new Date(2026, 10, 1, 0, 30), () => 0.99);
+        check(save.eligible.caffeine === true, "23:10 登記、隔天 00:30 考試，算同一晚的深夜咖啡因大師");
+      }
+
+      // migration
+      {
+        const v1 = {
+          version: 1, heroName: "璋瑞", targetLoops: 3, xp: 120,
+          subjects: buildSubjects(), minorPasses: {}, examPasses: {}, drafts: {}, lastQuote: "x",
+        };
+        const firstMajor = v1.subjects[0].majors[0];
+        for (const m of firstMajor.minors) v1.minorPasses[m.id] = 1;
+        v1.examPasses[firstMajor.id] = 1;
+        const saved = normalizeSave(JSON.parse(JSON.stringify(v1)));
+        const st = phaseState(saved, phasesOf(saved)[0]);
+        check(saved.subjects.length === 3 && saved.heroName === "璋瑞" && saved.heroNamed, "v1 存檔升級後章節和名字都還在，不必重創角色");
+        check(saved.minorPasses[firstMajor.minors[0].id] === 1 && saved.examPasses[firstMajor.id] === 1, "v1 遍數紀錄保留");
+        check(!saved.strategyChosen && st.hp > 0 && st.hp < st.maxHp, `v1 已唸的部分換算成已扣血 (${st.hp}/${st.maxHp})，並請使用者選策略`);
+      }
+
+      // content
+      {
+        let last = "";
+        let repeat = false;
+        for (let i = 0; i < 200; i += 1) {
+          const card = pickCard({ title: "第34條之1", majorTitle: "土地法", pass: 2 }, last);
+          if (card.text === last) repeat = true;
+          last = card.text;
+        }
+        check(!repeat, "鼓勵卡不會連續出現同一句");
+        check(pickCard({ title: "第34條之1", majorTitle: "", pass: 1 }, "", () => 0.4).text.length > 0, "鼓勵卡有內容");
+        check(scoreCard(5, 5).head.includes("5 題全對") && scoreCard(4, 5).head.includes("80 分") && scoreCard(2, 5).icon === "☕", "成績卡依分數換內容");
+      }
+
+      // report canvas
+      {
+        const canvas = drawReportCanvas({
+          today: "2026-10-31", heroName: "璋瑞", level: 12, title: "稅務試算達人", focusMs: 3 * 3600 * 1000,
+          conquered: [{ title: "稅基", pass: 1 }], exp: 400, progress: { pct: 12.5 },
+          week: Array.from({ length: 7 }, (_, i) => ({ key: `2026-10-${25 + i}`, exp: i * 50 })),
+        });
+        const url = canvas.toDataURL("image/png");
+        check(url.startsWith("data:image/png") && url.length > 20000, `今日戰報 PNG 產生成功 (${Math.round(url.length / 1024)} KB)`);
+      }
+
+      // built-in curriculum
+      {
+        const builtinMinors = CURRICULUM.flatMap((s) => s.majors.flatMap((m) => m.minors));
+        const ids = new Set();
+        for (const s of CURRICULUM) for (const mj of s.majors) for (const mn of [s, mj, ...mj.minors]) ids.add(mn.id);
+        const all = CURRICULUM.flatMap((s) => [s.id, ...s.majors.flatMap((mj) => [mj.id, ...mj.minors.map((mn) => mn.id)])]);
+        check(ids.size === all.length, `內建章節的編號沒有重複 (${all.length} 個)`);
+
+        const fresh = normalizeSave(null);
+        check(!fresh.heroNamed && !fresh.subjectsReady && !fresh.introSeen && fresh.heroName === "考生", "第一次開啟從創立角色開始");
+        const named = normalizeSave({ version: 2, heroName: "璋瑞", strategyChosen: true, strategy: 3, curriculumSeeded: true, subjects: [] });
+        check(named.heroNamed && named.subjectsReady && named.introSeen && named.heroName === "璋瑞", "已經取過名字、選過遍數的舊存檔，不必重走開場");
+        const pending = normalizeSave({ version: 2, heroName: "考生", heroNamed: false, strategyChosen: true, strategy: 3, curriculumSeeded: true, subjects: [] });
+        check(!pending.heroNamed && !pending.subjectsReady && !pending.introSeen, "還沒創角的存檔會從第一步開始");
+        check(fresh.curriculumSeeded && countableRows(fresh).length === builtinMinors.length,
+          `第一次開啟自動載入內建章節：${fresh.subjects.length} 科、${countableRows(fresh).length} 個小章`);
+
+        const first = countableRows(fresh)[0];
+        setStrategy(fresh, 3);
+        const r = doCheckin(fresh, first.minor.id, new Date(2026, 9, 31, 10), () => 0.99);
+        check(!r.error && fresh.minorPasses[first.minor.id] === 1 && r.damage > 0, `小章沒有細項也能直接打卡（-${r.damage} HP）`);
+
+        check(fresh.subjects.every((s) => s.majors.length === 1), "每一科底下只有一層章節（內部只有一個群組）");
+        check(fresh.subjects.map((s) => s.title).join("、") === "民法、土地登記、信託法、土地稅法、土地法、地政士法"
+          && countableRows(fresh).length === 98,
+          `預設大綱是 6 科 98 章（${fresh.subjects.map((s) => s.title).join("、")}）`);
+        check(locate(fresh, "b:civil-17").minor.boss && locate(fresh, "b:civil-18").minor.boss && locate(fresh, "b:land-17").minor.boss
+          && !locate(fresh, "b:civil-1").minor.boss, "魔王旗幟掛在共有、抵押權、優先購買權之競合");
+
+        const civ = groupOf(locate(fresh, "b:civil").subject);
+        const victim = civ.minors[2];
+        civ.minors.splice(2, 1);
+        forgetBuiltin(fresh, victim.id);
+        const lostOne = locate(fresh, "b:civil-30").minor;
+        civ.minors = civ.minors.filter((mn) => mn !== lostOne);
+        const again = normalizeSave(JSON.parse(JSON.stringify(fresh)));
+        check(!locate(again, victim.id), "使用者刪掉的內建章節，重新開啟後不會被加回來");
+        check(Boolean(locate(again, "b:civil-30")), "內建課綱新增的章節，舊存檔重新開啟後自動補上");
+        check(again.minorPasses[first.minor.id] === 1, "補章節時保留原本的打卡進度");
+        restoreCurriculum(again);
+        check(Boolean(locate(again, victim.id)), "「補回內建章節」可以把刪掉的找回來");
+
+        const custom = { id: makeId(), title: "自訂章節", boss: false, details: [] };
+        groupOf(again.subjects[0]).minors.push(custom);
+        const kept = normalizeSave(JSON.parse(JSON.stringify(again)));
+        check(Boolean(locate(kept, custom.id)), "使用者自己新增的章節會留著");
+
+        const legacy = normalizeSave({ version: 2, strategyChosen: true, subjects: buildSubjects() });
+        check(legacy.subjects.length === 3 && !legacy.curriculumSeeded, "已經有自訂章節的舊存檔，不會被硬塞內建章節");
+
+        const major = locate(fresh, "b:civil-all").major;
+        const qs = buildExam(major, mulberry32(7), fresh);
+        check(qs.length === 5 && qs.every((q) => q.answer >= 0 && q.answer < q.choices.length && q.explain && q.tag),
+          `民法小測驗從題庫抽 ${qs.length} 題，每題都有章節、正解和說明`);
+        const seenPrompts = new Set();
+        for (let seed = 0; seed < 12; seed += 1) buildExam(major, mulberry32(seed), fresh).forEach((q) => seenPrompts.add(q.prompt));
+        check(seenPrompts.size > 5, `同一科反覆考試會換題（抽到 ${seenPrompts.size} 題不同題幹）`);
+        const customMajor = {
+          id: "custom-major", title: "自訂", boss: false,
+          questions: [{ id: "cq", prompt: "自訂題幹", choices: ["甲", "乙"], answer: 1 }],
+          minors: major.minors,
+        };
+        const mixed = buildExam(customMajor, mulberry32(3), fresh);
+        check(mixed.some((q) => q.prompt === "自訂題幹" && q.choices[q.answer] === "乙"), "自訂考題會優先出現，而且選項洗牌後正解仍指對");
+        const tiny = { id: "tiny", title: "單章", boss: false, questions: [], minors: [{ id: "tiny-1", title: "唯一章節", details: [] }] };
+        check(buildExam(tiny, mulberry32(8), fresh).length === 1, "沒有題庫、只有 1 個章節的科目也能出題");
+        const chapterIds = new Set(CURRICULUM.flatMap((s) => s.majors.flatMap((m) => m.minors.map((n) => n.id))));
+        check(QUESTION_BANK.length > 0 && QUESTION_BANK.every((q) => chapterIds.has(q.chapterId) && q.choices.length === 4 && q.answer >= 0 && q.answer < 4 && q.explain),
+          `題庫 ${QUESTION_BANK.length} 題都掛在現有章節`);
+
+        const tax = locate(fresh, "b:tax").subject;
+        const taxMinors = tax.majors.flatMap((mj) => mj.minors.map((mn) => mn.title));
+        check(tax.majors.length === 1 && taxMinors.join("、") === "地價稅、田賦、房屋稅、土地增值稅、房地合一所得稅、契稅、遺產稅、贈與稅、稅捐稽徵法、工程受益費",
+          `土地稅法是兩層：科目底下直接十個章節（${taxMinors.join("、")}）`);
+        check(locate(fresh, "b:tax").subject.title === "土地稅法", "預設科目名稱是土地稅法");
+
+        const renamed = normalizeSave({
+          version: 2, strategyChosen: true, strategy: 3, curriculumSeeded: true,
+          subjects: [{ id: "b:tax", title: "我的稅法筆記", majors: [{ id: "b:tax-all", title: "我的稅法筆記", boss: false, questions: [], minors: [
+            { id: "b:tax-1", title: "地價稅（自訂）", boss: false, details: [] },
+          ] }] }],
+          minorPasses: { "b:tax-1": 2 },
+        });
+        check(locate(renamed, "b:tax").subject.title === "我的稅法筆記" && locate(renamed, "b:tax-1").minor.title === "地價稅（自訂）",
+          "使用者改過的科目、章節名稱會留著");
+        check(locate(renamed, "b:tax-2").minor.title === "田賦" && renamed.minorPasses["b:tax-1"] === 2,
+          "沒改過的預設章節會補上，改過的章節進度還在");
+        const swapped = normalizeSave({
+          version: 2, strategyChosen: true, strategy: 3, curriculumSeeded: true,
+          subjects: [{ id: "b:civ", title: "民法概要與信託法概要", majors: [{ id: "b:civ-all", title: "民法概要與信託法概要", questions: [], minors: [
+            { id: "b:civ-c1", title: "民法總則", details: [] },
+          ] }] }],
+          minorPasses: { "b:civ-c1": 1 },
+        });
+        check(!locate(swapped, "b:civ") && !swapped.minorPasses["b:civ-c1"] && locate(swapped, "b:civil-1").minor.title === "行為能力",
+          "舊的預設大綱會換成新的民法章節");
+        const titled = normalizeSave({
+          version: 2, strategyChosen: true, strategy: 3, curriculumSeeded: true,
+          subjects: [{ id: "b:tax", title: "土地稅法規", majors: [{ id: "b:tax-all", title: "土地稅法規", questions: [], minors: [] }] }],
+        });
+        check(locate(titled, "b:tax").subject.title === "土地稅法", "還停在舊名稱「土地稅法規」的，會改成土地稅法");
+        const reordered = normalizeSave({
+          version: 2, strategyChosen: true, strategy: 3, curriculumSeeded: true,
+          subjects: [
+            { id: "mine", title: "我自己的科目", majors: [{ id: "mine-all", title: "我自己的科目", questions: [], minors: [{ id: "mine-1", title: "自訂章", details: [] }] }] },
+            { id: "b:agent", title: "地政士法", majors: [{ id: "b:agent-all", title: "地政士法", questions: [], minors: [{ id: "b:agent-1", title: "總則", details: [] }] }] },
+            { id: "b:civil", title: "民法", majors: [{ id: "b:civil-all", title: "民法", questions: [], minors: [{ id: "b:civil-1", title: "行為能力", details: [] }] }] },
+          ],
+        });
+        const orderIds = reordered.subjects.map((s) => s.id);
+        check(orderIds[0] === "mine" && orderIds.indexOf("b:agent") < orderIds.indexOf("b:civil") && orderIds.includes("b:deed"),
+          "自己加的科目和調整過的順序會留著，缺的預設科目會補進來");
+        const stale = JSON.parse(JSON.stringify(fresh));
+        locate(stale, "b:tax").subject.majors.push({ id: "b:tax-land", title: "土地稅法及其施行細則", boss: false, questions: [], minors: [{ id: "b:tax-land-1", title: "地價稅", details: [] }] });
+        stale.minorPasses["b:tax-land-1"] = 2;
+        const cleaned = normalizeSave(stale);
+        check(!locate(cleaned, "b:tax-land") && !cleaned.minorPasses["b:tax-land-1"] && Boolean(locate(cleaned, "b:tax-all")) && cleaned.subjects.every((s) => s.majors.length === 1),
+          "舊版土地稅大章在存檔裡會被移除，進度一起清掉，仍然只剩一層");
+
+        // 舊三層存檔壓平：所有小章併到同一層，魔王旗幟落到小章，考試進度取較低的那個
+        const three = normalizeSave({
+          version: 2, strategyChosen: true, strategy: 3, curriculumSeeded: true,
+          subjects: [{ id: "s", title: "自訂科", majors: [
+            { id: "m1", title: "甲大章", boss: true, questions: [{ id: "q", prompt: "Q", choices: ["a", "b"], answer: 0 }], minors: [{ id: "n1", title: "甲一", details: [] }, { id: "n2", title: "甲二", details: [] }] },
+            { id: "m2", title: "乙大章", boss: false, questions: [], minors: [{ id: "n3", title: "乙一", details: [] }] },
+          ] }],
+          minorPasses: { n1: 1, n2: 1, n3: 1 }, examPasses: { m1: 1, m2: 0 },
+        });
+        const flatSubject = three.subjects[0];
+        check(flatSubject.majors.length === 1 && groupOf(flatSubject).minors.map((mn) => mn.title).join() === "甲一,甲二,乙一",
+          "舊三層存檔壓成一層，章節順序保留");
+        check(locate(three, "n1").minor.boss && locate(three, "n2").minor.boss && !locate(three, "n3").minor.boss, "壓平時大章的魔王旗幟落到它的章節");
+        check((three.examPasses[groupOf(flatSubject).id] || 0) === 0 && groupOf(flatSubject).questions.length === 1 && three.minorPasses.n3 === 1,
+          "壓平後考題合併、考試遍數取較低者、打卡進度不變");
+      }
+      {
+        const save = normalizeSave(null);
+        setStrategy(save, 3);
+        const rng = mulberry32(99);
+        let now = new Date(2026, 10, 1, 9);
+        let early = false;
+        for (let round = 0; round < 10; round += 1) {
+          for (const row of countableRows(save)) {
+            const r = doCheckin(save, row.minor.id, now, rng);
+            if (!r.error && r.after.remCount > 0 && r.after.hp <= 0) early = true;
+            now = new Date(now.getTime() + 20 * 60 * 1000);
+          }
+          for (const s of save.subjects) for (const mj of s.majors) {
+            if (examBlock(save, mj)) continue;
+            doExam(save, mj.id, rng() < 0.4 ? 5 : 4, 5, now, rng);
+          }
+        }
+        const st = phaseState(save, phasesOf(save)[0]);
+        const n = countableRows(save).length;
+        check(!early && st.hp === 0 && st.maxHp === n * 300 && st.dealt === st.maxHp,
+          `整套內建章節刷 3 遍：總血量 ${st.maxHp.toLocaleString()}（${n} 小章 × 3 × 100），最後剛好歸零`);
+      }
+
+      // study timer is global; chapter completion is a separate check
+      {
+        const save = normalizeSave({ version: 2, strategyChosen: true, strategy: 3, subjects: buildSubjects() });
+        const [a, b] = countableRows(save).map((row) => row.minor);
+        const t0 = new Date(2026, 10, 1, 9).getTime();
+        const min = 60 * 1000;
+        const day = dayKey(new Date(t0));
+
+        const first = rawCheckin(save, a.id, new Date(t0), () => 0.99);
+        check(!first.error && first.studied === 0 && save.minorPasses[a.id] === 1 && !save.timer.running, "沒開計時也能勾選完成，而且不會順便開表");
+        check(Boolean(rawCheckin(save, a.id, new Date(t0 + min)).error) && save.minorPasses[a.id] === 1, "等小測驗的章節不能再勾下一遍");
+
+        startStudy(save, t0 + 2 * min);
+        check(save.timer.running && !save.timer.minorId, "開始唸書只計時間，不綁章節");
+        pauseTimer(save, t0 + 22 * min);
+        check(sessionMs(save, t0 + 30 * min) === 20 * min && save.days[day].focusMs === 20 * min, "暫停把這段記到今日專注，暫停期間不計時");
+        check(!save.titles.read30, "唸滿 20 分鐘先暫停，還沒到念書稱號");
+        resumeTimer(save, t0 + 30 * min);
+        const second = rawCheckin(save, b.id, new Date(t0 + 40 * min), () => 0.99);
+        check(!second.error && save.minorPasses[b.id] === 1 && save.timer.running, "唸書計時中勾選章節，計時繼續跑");
+        check(save.days[day].focusMs === 20 * min && save.days[day].conquered.at(-1).title === b.title, "勾選只記下攻下哪一章，時間留在專注計時");
+
+        const reloaded = normalizeSave(JSON.parse(JSON.stringify(save)));
+        check(reloaded.timer.running && !reloaded.timer.minorId, "重新整理後唸書計時還在，仍然不綁章節");
+        const major = locate(reloaded, b.id).major;
+        major.minors = major.minors.filter((mn) => mn.id !== b.id);
+        const pruned = normalizeSave(JSON.parse(JSON.stringify(reloaded)));
+        check(pruned.timer.running && !pruned.timer.minorId, "刪掉章節不會把唸書計時關掉");
+
+        stopStudy(save, t0 + 40 * min);
+        check(!save.timer.running && save.timer.sessionMs === 0 && save.days[day].focusMs === 30 * min && save.minorPasses[b.id] === 1, "結束這段把剩下的時間記入今日專注，章節遍數不變");
+        check(save.titles.read30 === day && !save.titles.read2h, "累計唸滿 30 分鐘直接給【晨讀謄本生】，不出招，也還沒到 2 小時");
+
+        const legacy = normalizeSave({ version: 2, strategyChosen: true, subjects: buildSubjects(), timer: { running: true, startedAt: Date.now() - 5 * min, sessionMs: 0, minorId: "old-chapter" } });
+        check(legacy.timer.running && !legacy.timer.minorId, "舊的章節計時改成一般唸書時間，繼續跑");
+      }
+
+      {
+        const save = normalizeSave({ version: 2, strategyChosen: true, strategy: 3, subjects: buildSubjects() });
+        const rows = countableRows(save);
+        const first = nextAction(save);
+        check(first.kind === "study" && first.minor.id === rows[0].minor.id && first.pass === 1, "還沒打卡時，接著唸指向第一個小章");
+        const now = new Date(2026, 10, 2, 9);
+        for (const row of rows.slice(0, 3)) doCheckin(save, row.minor.id, now, () => 0.9);
+        const exam = nextAction(save);
+        check(exam.kind === "exam" && exam.subject.title === "民法概要" && exam.pass === 1, "一科的章節都打完卡，接著做改成小測驗");
+        doExam(save, exam.major.id, 4, 5, now, () => 0.9);
+        const after = nextAction(save);
+        check(after.kind === "study" && after.minor.title === "第34條之1" && after.pass === 1, "小測驗通過後，接著唸跳到下一科");
+        const empty = nextAction(normalizeSave({ version: 2, strategyChosen: true, strategy: 3, subjects: [{ id: "s", title: "空科", majors: [{ id: "m", title: "空章", questions: [], minors: [] }] }] }));
+        check(empty.kind === "empty", "沒有章節時，不說成全部完成");
+      }
+
+      check(TITLES.length === 8, "稀有頭銜共 8 個");
+      lines.unshift(fails ? `總結：${fails} 項失敗` : `總結：全部 ${lines.length} 項通過`);
+      document.querySelector("#out").textContent = lines.join("\n");
+    </script>
+  </body>
+</html>

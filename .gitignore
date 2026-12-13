@@ -1,0 +1,5 @@
+tests/shots/
+tests/downloads/
+tests/ui_drive.log
+__pycache__/
+*.pyc
